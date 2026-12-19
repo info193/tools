@@ -287,19 +287,20 @@ func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPe
 	return l.computePeak(times, items)
 }
 
-// 按封顶区间的实际起点累计，跨午夜不清零，独立时段不共用额度。
-func (p periodTimes) cappedPrice(at time.Time, member int64, amount decimal.Decimal, paid map[time.Time]decimal.Decimal) decimal.Decimal {
+// 按封顶区间起点累计，同时标记本段是否已由先前支付的封顶金额覆盖。
+func (p periodTimes) cappedPrice(at time.Time, member int64, amount decimal.Decimal, paid map[time.Time]decimal.Decimal) (decimal.Decimal, bool) {
 	for _, peak := range p.peaks {
 		start, _, ok := peak.bounds(at)
 		if !ok {
 			continue
 		}
 		remaining := chargeRate(member, peak.IdlePrice, peak.MemberPrice).Sub(paid[start])
+		isCovered := paid[start].IsPositive() && !remaining.IsPositive()
 		charged := decimal.Max(decimal.NewFromInt(0), decimal.Min(remaining, amount))
 		paid[start] = paid[start].Add(charged)
-		return charged
+		return charged, isCovered
 	}
-	return amount
+	return amount, false
 }
 
 // 按时间顺序扣减剩余封顶额度，明细保留封顶前的原价。
@@ -319,7 +320,7 @@ func (l *Charging) computePeak(times []periodTimes, items map[string]HourPeriodL
 			i++
 		}
 		price := decimal.NewFromFloat(item.Price)
-		charged := times[i].cappedPrice(at, l.member, price, paid)
+		charged, _ := times[i].cappedPrice(at, l.member, price, paid)
 		if charged.LessThan(price) {
 			item.HourPeak = 1
 			item.HourPeakPrice, _ = charged.Float64()

@@ -1105,13 +1105,13 @@ func (l *ChargingTransfer) MoneyTransfer(money float64, startDate string) (strin
 	balance := decimal.NewFromFloat(money)
 	at := start
 	lastPaid := start
-	for balance.IsPositive() {
+	for {
 		period, ok := l.periods.periodAt(at, l.member)
 		if !ok || period.Price < 0 {
 			break
 		}
 		rate := decimal.NewFromFloat(period.Price)
-		for at.Before(period.EndTime) && balance.IsPositive() {
+		for at.Before(period.EndTime) {
 			// 整个节假日年度都没有可扣金额时，避免免费配置导致无限循环。
 			if !at.Before(lastPaid.AddDate(1, 0, 1)) {
 				return startDate, lastPaid.Format(layout), nil
@@ -1119,9 +1119,14 @@ func (l *ChargingTransfer) MoneyTransfer(money float64, startDate string) (strin
 			end := at.Add(time.Duration(60-at.Minute()) * time.Minute)
 			minutes := int64(end.Sub(at) / time.Minute)
 			raw := rate.Mul(decimal.NewFromInt(minutes)).Div(decimal.NewFromInt(60))
-			cost := period.cappedPrice(at, l.member, raw, paid)
+			cost, isCovered := period.cappedPrice(at, l.member, raw, paid)
+			// 余额刚好用完时，只延续已付满的封顶时段。
+			if balance.IsZero() && !isCovered {
+				return startDate, at.Format(layout), items
+			}
 			isCapped := cost.LessThan(raw)
-			if cost.GreaterThan(balance) {
+			isPartial := cost.GreaterThan(balance)
+			if isPartial {
 				isCapped = false
 				minutes = balance.Mul(decimal.NewFromInt(60)).Div(rate).Ceil().IntPart()
 				end = at.Add(time.Duration(minutes) * time.Minute)
@@ -1137,6 +1142,9 @@ func (l *ChargingTransfer) MoneyTransfer(money float64, startDate string) (strin
 				item.HourPeakPrice = price
 			}
 			items[at.Format("2006-01-02 15")] = item
+			if isPartial {
+				return startDate, item.EndDate, items
+			}
 			balance = balance.Sub(cost)
 			at = end
 			if cost.IsPositive() {

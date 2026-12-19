@@ -207,3 +207,48 @@ func TestChargeEmptyPeriods(t *testing.T) {
 		}
 	}
 }
+
+// 刚好付满封顶时，后续免费分钟应延续到该封顶时段结束。
+func TestMoneyTransferCap(t *testing.T) {
+	hours := []utils.CPHour{
+		{Start: 0, End: 12, IdlePrice: "60", MemberPrice: "30"},
+		{Start: 12, End: 14, IdlePrice: "120", MemberPrice: "60"},
+		{Start: 14, End: 22, IdlePrice: "60", MemberPrice: "30"},
+		{Start: 22, End: 24, IdlePrice: "120", MemberPrice: "60"},
+	}
+	peaks := []utils.CPHour{
+		{Start: 10, End: 14, IdlePrice: "80", MemberPrice: "30"},
+		{Start: 14, End: 16, IdlePrice: "60", MemberPrice: "30"},
+		{Start: 22, End: 6, IdlePrice: "90", MemberPrice: "45"},
+	}
+	rules := utils.ChargePeriodAssembly{Hour: &utils.ChargePeriodSetHour{Hour: hours, HourPeak: peaks}}
+	for _, tc := range []struct {
+		name, start, end string
+		member           int64
+		money            float64
+		minutes          int64
+	}{
+		{"未达封顶", "2026-05-03 10:00", "2026-05-03 11:19", 0, 79, 79},
+		{"恰好封顶后换价", "2026-05-03 10:00", "2026-05-03 14:00", 0, 80, 240},
+		{"跨入下一封顶区间", "2026-05-03 10:00", "2026-05-03 14:01", 0, 81, 241},
+		{"会员整点封顶", "2026-05-03 10:00", "2026-05-03 14:00", 1, 30, 240},
+		{"相邻两个时段均封顶", "2026-05-03 10:00", "2026-05-03 16:00", 0, 140, 360},
+		{"非整点跨夜封顶", "2026-05-03 23:15", "2026-05-04 06:00", 0, 90, 405},
+		{"会员跨夜封顶", "2026-05-03 23:15", "2026-05-04 06:00", 1, 45, 405},
+		{"封顶前用完", "2026-05-03 09:00", "2026-05-03 10:00", 0, 60, 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, end, items := utils.NewChargeModeTransfer(rules, tc.member, 1, 0).MoneyTransfer(tc.money, tc.start)
+			var minutes int64
+			var total float64
+			for _, item := range items {
+				minutes += item.Duration
+				total += item.Price
+			}
+			price, _ := utils.NewChargeMode(rules, tc.member, 1, 0).Outlay(tc.start, tc.end)
+			if end != tc.end || minutes != tc.minutes || total != tc.money || price != tc.money {
+				t.Fatalf("应到 %s，实际到 %s，明细 %d 分钟 %.2f 元，正算 %.2f 元", tc.end, end, minutes, total, price)
+			}
+		})
+	}
+}
