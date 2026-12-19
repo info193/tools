@@ -1,11 +1,10 @@
 package utils
 
 import (
-	"fmt"
-	"github.com/shopspring/decimal"
 	"sort"
-	"strconv"
 	"time"
+
+	"github.com/shopspring/decimal"
 )
 
 // 收费时段设置
@@ -79,6 +78,7 @@ type Charging struct {
 }
 
 type periodTimes struct {
+	peaks     []CPHour
 	StartTime time.Time `json:"start_time"`
 	EndTime   time.Time `json:"end_time"`
 	Index     int       `json:"index"`
@@ -131,714 +131,309 @@ func (l *Charging) fillTime(startDateTime, endDateTime time.Time) time.Time {
 	return endDateTime
 }
 
-// 需注意：不管是否是跨日还是当日，开始时间不能为24，已0开始。
-// 当日可以有24点,跨日不能出现24点，已0点开始。
-// 计费
+// 按日期选择收费时段和封顶时段。同组的所有节假日共用一套配置。
+func (p ChargePeriodAssembly) dailyPeriods(at time.Time) *PeriodChild {
+	if p.Holiday != nil {
+		date := at.Format("01-02")
+		for i, dates := range p.Holiday.Date {
+			if !ContainsSliceString(dates, date) || i >= len(p.Holiday.Hour) || len(p.Holiday.Hour[i]) == 0 {
+				continue
+			}
+			periods := &PeriodChild{Hour: p.Holiday.Hour[i]}
+			if i < len(p.Holiday.HourPeak) {
+				periods.HourPeak = p.Holiday.HourPeak[i]
+			}
+			return periods
+		}
+	}
+	if p.Week != nil && len(p.Week.Hour) > 0 {
+		day := int64(at.Weekday())
+		if day == 0 {
+			day = 7
+		}
+		if ContainsSliceInt64(p.Week.Week, day) {
+			return &PeriodChild{Hour: p.Week.Hour, HourPeak: p.Week.HourPeak}
+		}
+	}
+	if p.Hour != nil {
+		return &PeriodChild{Hour: p.Hour.Hour, HourPeak: p.Hour.HourPeak}
+	}
+	return nil
+}
+
+// 时段包含起点、不含终点。跨夜时段凌晨部分归入前一天开始的区间。
+func (h CPHour) bounds(at time.Time) (time.Time, time.Time, bool) {
+	if h.Start < 0 || h.Start >= 24 || h.End < 0 || h.End > 24 || h.Start == h.End {
+		return time.Time{}, time.Time{}, false
+	}
+	year, month, day := at.Date()
+	start := time.Date(year, month, day, int(h.Start), 0, 0, 0, at.Location())
+	end := time.Date(year, month, day, int(h.End), 0, 0, 0, at.Location())
+	if h.Start > h.End {
+		if at.Before(start) {
+			start = start.AddDate(0, 0, -1)
+		} else {
+			end = end.AddDate(0, 0, 1)
+		}
+	}
+	return start, end, !at.Before(start) && at.Before(end)
+}
+
+// 按会员身份读取单价或封顶金额。
+func chargeRate(member int64, idle, memberPrice string) decimal.Decimal {
+	if member == 1 {
+		idle = memberPrice
+	}
+	rate, _ := decimal.NewFromString(idle)
+	return rate
+}
+
+// 正算和反算使用相同的时段边界，跨夜时沿用当前时段至结束。
+func (p ChargePeriodAssembly) periodAt(at time.Time, member int64) (periodTimes, bool) {
+	periods := p.dailyPeriods(at)
+	if periods == nil {
+		return periodTimes{}, false
+	}
+	for _, h := range periods.Hour {
+		_, end, ok := h.bounds(at)
+		if !ok {
+			continue
+		}
+		price, _ := chargeRate(member, h.IdlePrice, h.MemberPrice).Float64()
+		return periodTimes{StartTime: at, EndTime: end, Price: price, peaks: periods.HourPeak}, true
+	}
+	return periodTimes{}, false
+}
+
+// 首档有价格时启用阶梯，兼容旧快照中的空占位。
+func (p ChargePeriodAssembly) hasStairs() bool {
+	for _, stair := range p.HourStairs {
+		if stair.Start == 0 && (stair.Index == 0 || stair.End > 0) && (stair.IdlePrice != "" || stair.MemberPrice != "") {
+			return true
+		}
+	}
+	return false
+}
+
+// 按使用时段计算应收和明细。
 func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPeriodList) {
-	var price float64
-	//periodList := make([]*PeriodList, 0)
-	hourPeriodList := make(map[string]HourPeriodList, 0)
-	//periods := make(map[int64]float64) // 时段费用详情
-	startDateTime, _ := time.ParseInLocation("2006-01-02 15:04", startDate, time.Local)
-	endDateTime, _ := time.ParseInLocation("2006-01-02 15:04", endDate, time.Local)
-	// 自定义周期必须能向前推进计费时间。
+	const layout = "2006-01-02 15:04"
+	start, err := time.ParseInLocation(layout, startDate, time.Local)
+	if err != nil {
+		return 0, nil
+	}
+	end, err := time.ParseInLocation(layout, endDate, time.Local)
+	if err != nil || !end.After(start) {
+		return 0, nil
+	}
 	if (l.chargingMode == 10 || l.chargingMode == 11) && l.cycleMinute <= 0 {
 		return 0, nil
 	}
-	endDateTime = l.fillTime(startDateTime, endDateTime) // 填充时间
-
-	//l.getCharge(startDateTime, endDateTime)
-	startDateYMD := startDateTime.Format("2006-01-02")
-	endDateYMD := endDateTime.Format("2006-01-02")
-	k := 0
-	// 阶梯应从第 0 分钟开始。缺少首档或只有空占位时沿用时段价。
-	hasFirstStair := false
-	if len(l.periods.HourStairs) > 0 {
-		for _, stair := range l.periods.HourStairs {
-			isFirst := stair.Start == 0 && (stair.Index == 0 || stair.End > 0)
-			if isFirst && (stair.IdlePrice != "" || stair.MemberPrice != "") {
-				hasFirstStair = true
-				break
-			}
-		}
-	}
-	if hasFirstStair {
-		return l.stairs(startDateTime, endDateTime, l.periods.HourStairs)
-	} else {
-		times := make([]periodTimes, 0)
-		currentTime := startDateTime
-		for currentTime.Before(endDateTime) {
-			year, month, day := currentTime.Date()
-			nextDay := time.Date(year, month, day+1, 0, 0, 0, 0, currentTime.Location())
-			isOk := 0
-			hours := make(map[int]ChargePeriod, 0)
-			var hourPrice float64
-			// 节假日
-			if l.periods.Holiday != nil && isOk == 0 {
-				startDate := currentTime.Format("01-02")
-				for _, value := range l.periods.Holiday.Date {
-					if ContainsSliceString(value, startDate) {
-						for index, val := range value {
-							if val == startDate {
-								for ind, hour := range l.periods.Holiday.Hour[index] {
-									hourPrice, _ = strconv.ParseFloat(hour.IdlePrice, 10)
-									if l.member == 1 {
-										hourPrice, _ = strconv.ParseFloat(hour.MemberPrice, 10)
-									}
-									var start string
-									var end string
-									if hour.Start < 10 {
-										start = fmt.Sprintf("0%v:00", hour.Start)
-									} else {
-										start = fmt.Sprintf("%v:00", hour.Start)
-									}
-									if hour.End < 10 {
-										end = fmt.Sprintf("0%v:00", hour.End)
-									} else {
-										end = fmt.Sprintf("%v:00", hour.End)
-									}
-									//if hour.End == 24 {
-									//	end = "23:59"
-									//}
-									//var hourPeak *[]CPHour
-									//if len(l.periods.Holiday.HourPeak[index]) >= 1 {
-									//	hourPeak = &l.periods.Holiday.HourPeak[index]
-									//}
-									//fmt.Println("=====", hourPeak)
-									//var hourStairs *[]HourStairs
-									//if len(l.periods.Holiday.HourStairs[index]) >= 1 {
-									//	isHourStairs = 1
-									//	//hourStairs = &l.periods.Holiday.HourStairs[index]
-									//	hourStairsArr[currentTime.Format("2006-01-02")] = l.periods.Holiday.HourStairs[index]
-									//}
-									//var minConsume *ChargePeriodMinConsume
-									//if index >= 0 && index < len(l.periods.Holiday.MinConsume) {
-									//	minConsume = &l.periods.Holiday.MinConsume[index]
-									//}
-									///////////////////////////////////////////////
-									//fmt.Println(l.periods.Holiday.HourPeak[index], "------")
-									//fmt.Println(l.periods.Holiday.HourStairs[index], "======")
-									//fmt.Println(l.periods.Holiday.MinConsume[index], "???????")
-									hours[ind] = ChargePeriod{StartPeriod: hour.Start, EndPeriod: hour.End, Start: start, End: end, Price: hourPrice}
-								}
-								//fmt.Println("节假日在范围内", hours)
-								continue
-							}
-						}
-						isOk = 1
-						continue
-					}
-				}
-			}
-
-			// 星期
-			if l.periods.Week != nil && isOk == 0 {
-				startDay := int64(currentTime.Weekday())
-				if startDay == 0 {
-					startDay = 7
-				}
-				if ContainsSliceInt64(l.periods.Week.Week, startDay) {
-					isOk = 1
-					for ind, hour := range l.periods.Week.Hour {
-						hourPrice, _ = strconv.ParseFloat(hour.IdlePrice, 10)
-						if l.member == 1 {
-							hourPrice, _ = strconv.ParseFloat(hour.MemberPrice, 10)
-						}
-						var start string
-						var end string
-						if hour.Start < 10 {
-							start = fmt.Sprintf("0%v:00", hour.Start)
-						} else {
-							start = fmt.Sprintf("%v:00", hour.Start)
-						}
-						if hour.End < 10 {
-							end = fmt.Sprintf("0%v:00", hour.End)
-						} else {
-							end = fmt.Sprintf("%v:00", hour.End)
-						}
-						//if hour.End == 24 {
-						//	end = "23:59"
-						//}
-						//var hourPeak *[]CPHour
-						//if len(l.periods.Week.HourPeak) >= 1 {
-						//	hourPeak = &l.periods.Week.HourPeak
-						//}
-						//var hourStairs *[]HourStairs
-						//if len(l.periods.Week.HourStairs) >= 1 {
-						//	isHourStairs = 1
-						//	hourStairsArr[currentTime.Format("2006-01-02")] = l.periods.Week.HourStairs
-						//	hourStairs = &l.periods.Week.HourStairs
-						//}
-						//var minConsume *ChargePeriodMinConsume
-						//if l.periods.Week.MinConsume != nil {
-						//	minConsume = l.periods.Week.MinConsume
-						//}
-						hours[ind] = ChargePeriod{StartPeriod: hour.Start, EndPeriod: hour.End, Start: start, End: end, Price: hourPrice}
-					}
-
-					//fmt.Println(tempStartTime.Format(time.DateTime), "开始时间存在星期")
-					//fmt.Println("星期在范围内", tempCurrentTime.Format(time.DateTime))
-				}
-			}
-
-			// 小时
-			if l.periods.Hour != nil && isOk == 0 {
-				isOk = 1
-				for ind, hour := range l.periods.Hour.Hour {
-					hourPrice, _ = strconv.ParseFloat(hour.IdlePrice, 10)
-					if l.member == 1 {
-						hourPrice, _ = strconv.ParseFloat(hour.MemberPrice, 10)
-					}
-					var start string
-					var end string
-					if hour.Start < 10 {
-						start = fmt.Sprintf("0%v:00", hour.Start)
-					} else {
-						start = fmt.Sprintf("%v:00", hour.Start)
-					}
-					if hour.End < 10 {
-						end = fmt.Sprintf("0%v:00", hour.End)
-					} else {
-						end = fmt.Sprintf("%v:00", hour.End)
-					}
-					if hour.End == 24 {
-						end = "23:59"
-					}
-					//var hourPeak *[]CPHour
-					//if len(l.periods.Hour.HourPeak) >= 1 {
-					//	hourPeak = &l.periods.Hour.HourPeak
-					//}
-					//var hourStairs *[]HourStairs
-					//if len(l.periods.Hour.HourStairs) >= 1 {
-					//	isHourStairs = 1
-					//	hourStairsArr[currentTime.Format("2006-01-02")] = l.periods.Hour.HourStairs
-					//	hourStairs = &l.periods.Hour.HourStairs
-					//}
-					//var minConsume *ChargePeriodMinConsume
-					//if l.periods.Hour.MinConsume != nil {
-					//	minConsume = l.periods.Hour.MinConsume
-					//}
-					hours[ind] = ChargePeriod{StartPeriod: hour.Start, EndPeriod: hour.End, Start: start, End: end, Price: hourPrice}
-				}
-				//fmt.Println("小时在范围内")
-			}
-
-			var periodStartTime time.Time
-			var periodEndTime time.Time
-			count := len(hours)
-			for i := 0; i < count; i++ {
-				if period, ok := hours[i]; ok {
-					//if period.HourStairs != nil {
-					//	fmt.Println(tempCurrentTime.Format(time.DateTime), period.HourStairs, "=======")
-					//	continue
-					//}
-					//if period.HourPeak == nil && period.HourStairs != nil {
-					//	//fmt.Println(period.HourPeak, "??????")
-					//	// 判断如果时段封顶为空，且时段阶梯存在，则按时段阶梯计费
-					//	if len(*period.HourStairs) > 0 {
-					//		fmt.Println(*period.HourStairs, "..............", period.Start, period.End)
-					//		break
-					//	}
-					//}
-
-					//fmt.Println(period, "...", period.HourPeak)
-					// 隔日跨日
-					if period.Start > period.End && startDateYMD != endDateYMD {
-						// 当日跨日
-						periodStartTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), period.Start), time.Local)
-						if currentTime.Unix() < periodStartTime.Unix() {
-							periodStartTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", time.Unix(currentTime.Unix()-86400, 0).Format("2006-01-02"), period.Start), time.Local)
-							periodEndTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), period.End), time.Local)
-						} else {
-							periodStartTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), period.Start), time.Local)
-							periodEndTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", time.Unix(currentTime.Unix()+86400, 0).Format("2006-01-02"), period.End), time.Local)
-						}
-
-					}
-					// 当日
-					if period.Start > period.End && startDateYMD == endDateYMD && k == 0 {
-						if startDateTime.Format("15:04") > period.Start {
-							periodStartTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), period.Start), time.Local)
-							periodEndTime = endDateTime
-						} else {
-							periodStartTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", time.Unix(currentTime.Unix()-86400, 0).Format("2006-01-02"), period.Start), time.Local)
-							periodEndTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), period.End), time.Local)
-							if period.EndPeriod == 24 {
-								periodEndTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Add(86400*time.Second).Format("2006-01-02"), "00:00"), time.Local)
-							}
-						}
-						k++
-					}
-
-					// 判断 时段结束时间大于时段开始时间
-					if period.Start < period.End {
-						periodStartTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), period.Start), time.Local)
-						periodEndTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), period.End), time.Local)
-						if period.EndPeriod == 24 {
-							periodEndTime, _ = time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Add(86400*time.Second).Format("2006-01-02"), "00:00"), time.Local)
-						}
-					}
-
-					if currentTime.Unix() >= periodStartTime.Unix() && currentTime.Unix() <= periodEndTime.Unix() {
-						if currentTime.Unix() < periodEndTime.Unix() && periodEndTime.Unix() < endDateTime.Unix() {
-							times = append(times, periodTimes{StartTime: currentTime, EndTime: periodEndTime, Index: i, Start: period.Start, End: period.End, Price: period.Price})
-						}
-						// 判断时段结束时间 大于 传入的结束时间 则赋值且跳出
-						if endDateTime.Unix() <= periodEndTime.Unix() {
-							times = append(times, periodTimes{StartTime: currentTime, EndTime: endDateTime, Index: i, Start: period.Start, End: period.End, Price: period.Price})
-							currentTime = endDateTime
-							break
-						}
-						end := 1
-						if currentTime.Unix() == periodEndTime.Unix() && periodEndTime.Unix() < endDateTime.Unix() {
-							if periodV, ok := hours[int(i+1)]; ok {
-								nextPeriodStartTime, _ := time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), periodV.Start), time.Local)
-								if nextPeriodStartTime.Unix() >= periodEndTime.Unix() && nextPeriodStartTime.Unix() < endDateTime.Unix() {
-									end = 0
-								}
-							} else if periodV, ok := hours[0]; ok {
-								nextPeriodStartTime, _ := time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%s %s", currentTime.Format("2006-01-02"), periodV.Start), time.Local)
-								if nextPeriodStartTime.Unix() >= periodEndTime.Unix() && nextPeriodStartTime.Unix() < endDateTime.Unix() {
-									end = 0
-								}
-							}
-						}
-
-						if currentTime.Unix() == periodEndTime.Unix() && periodEndTime.Unix() < endDateTime.Unix() {
-							if end == 1 {
-								times = append(times, periodTimes{StartTime: currentTime, EndTime: endDateTime, Index: i, Start: period.Start, End: period.End, Price: period.Price})
-								currentTime = endDateTime
-							} else if currentTime.Unix() != periodEndTime.Unix() {
-								times = append(times, periodTimes{StartTime: currentTime, EndTime: periodEndTime, Index: i, Start: period.Start, End: period.End, Price: period.Price})
-								currentTime = periodEndTime
-							}
-							continue
-						}
-						currentTime = periodEndTime
-					}
-				}
-			}
-			// 到达次日零点才重新读取时段，避免未匹配时重复计费。
-			if currentTime.Before(nextDay) {
-				break
-			}
-		}
-		// 1按分钟计费
-		if l.chargingMode == 1 {
-			_, hourPeriodList = l.computeMinute(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-			// 时段封顶
-			// 时段阶梯
-			//fmt.Println(hourPeriodList, "....===")
-		}
-		// 2按半小时计费
-		if l.chargingMode == 2 {
-			_, hourPeriodList = l.computeHalfHour(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 3按半小时计费(跨时段)
-		if l.chargingMode == 3 {
-			_, hourPeriodList = l.computeHalfHourModeTwo(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 4按小时计费
-		if l.chargingMode == 4 {
-			_, hourPeriodList = l.computeHour(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 5按小时计费(跨时段)
-		if l.chargingMode == 5 {
-			_, hourPeriodList = l.computeHourModeTwo(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 6按半小时计费开台不足半小时按半小时计费，超过半小时按分钟计费
-		if l.chargingMode == 6 {
-			_, hourPeriodList = l.computeHalfHourOrMinute(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 7按半小时计费开台不足半小时按半小时计费，超过半小时按分钟计费(跨时段)
-		if l.chargingMode == 7 {
-			_, hourPeriodList = l.computeHalfHourOrMinuteModeTwo(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 8按小时计费开台不足1小时按小时计费，超过1小时按分钟计费
-		if l.chargingMode == 8 {
-			_, hourPeriodList = l.computeHourOrMinute(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 9按小时计费开台不足1小时按小时计费，超过1小时按分钟计费(跨时段)
-		if l.chargingMode == 9 {
-			_, hourPeriodList = l.computeHourOrMinuteModeTwo(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 10 以10分钟作为一个收费周期，第1分钟后开始计费
-		if l.chargingMode == 10 {
-			_, hourPeriodList = l.computeCycleAndMinute(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
-		// 11 以10分钟作为一个收费周期，第1分钟后开始计费(跨时段)
-		if l.chargingMode == 11 {
-			_, hourPeriodList = l.computeCycleAndMinuteModeTwo(times)
-			price, hourPeriodList = l.computePeak(hourPeriodList)
-		}
+	end = l.fillTime(start, end)
+	if l.periods.hasStairs() {
+		price, _, items := l.stairs(start, int64(end.Sub(start)/time.Minute), decimal.NewFromInt(0))
+		return price, items
 	}
 
-	//时段封顶,算出时段所有价格,减掉该时段内金额，然后再加上封顶时段价格
-	//阶段计费，按时长算
-	return price, hourPeriodList
+	// 1. 时段结束后按当前日期匹配下一段。
+	times := make([]periodTimes, 0)
+	for at := start; at.Before(end); {
+		period, ok := l.periods.periodAt(at, l.member)
+		if !ok {
+			break
+		}
+		if period.EndTime.After(end) {
+			period.EndTime = end
+		}
+		times = append(times, period)
+		at = period.EndTime
+	}
+	if len(times) == 0 {
+		return 0, nil
+	}
+
+	// 2. 同一份时段明细只应用一次封顶。
+	var items map[string]HourPeriodList
+	switch l.chargingMode {
+	case 1:
+		_, items = l.computeMinute(times)
+	case 2:
+		_, items = l.computeHalfHour(times)
+	case 3:
+		_, items = l.computeHalfHourModeTwo(times)
+	case 4:
+		_, items = l.computeHour(times)
+	case 5:
+		_, items = l.computeHourModeTwo(times)
+	case 6:
+		_, items = l.computeHalfHourOrMinute(times)
+	case 7:
+		_, items = l.computeHalfHourOrMinuteModeTwo(times)
+	case 8:
+		_, items = l.computeHourOrMinute(times)
+	case 9:
+		_, items = l.computeHourOrMinuteModeTwo(times)
+	case 10:
+		_, items = l.computeCycleAndMinute(times)
+	case 11:
+		_, items = l.computeCycleAndMinuteModeTwo(times)
+	}
+	return l.computePeak(times, items)
 }
 
-func (l *Charging) computePeak(hourPeriodList map[string]HourPeriodList) (float64, map[string]HourPeriodList) {
-	dateSlice := make([]string, 0)
-	dateSlicePrice := make(map[string]float64, 0)
-	for date, val := range hourPeriodList {
-		dateSlice = append(dateSlice, date)
-		dateSlicePrice[date] = val.Price
+// 按封顶区间的实际起点累计，跨午夜不清零，独立时段不共用额度。
+func (p periodTimes) cappedPrice(at time.Time, member int64, amount decimal.Decimal, paid map[time.Time]decimal.Decimal) decimal.Decimal {
+	for _, peak := range p.peaks {
+		start, _, ok := peak.bounds(at)
+		if !ok {
+			continue
+		}
+		remaining := chargeRate(member, peak.IdlePrice, peak.MemberPrice).Sub(paid[start])
+		charged := decimal.Max(decimal.NewFromInt(0), decimal.Min(remaining, amount))
+		paid[start] = paid[start].Add(charged)
+		return charged
 	}
-	sort.Strings(dateSlice)
-	dateAccrual := make(map[string]map[int]float64, 0)
-	for _, date := range dateSlice {
-		isOk := 0
-		currentTime, _ := time.ParseInLocation("2006-01-02 15", date, time.Local)
-		period := int64(currentTime.Hour())
-		dateKey := currentTime.Format("2006-01-02")
-		dateTimeKey := currentTime.Format("2006-01-02 15")
-		if _, ok := dateAccrual[dateKey]; !ok {
-			dateAccrual[dateKey] = make(map[int]float64)
-		}
-		// 节假日
-		if l.periods.Holiday != nil && isOk == 0 {
-			startDate := currentTime.Format("01-02")
-			for _, value := range l.periods.Holiday.Date {
-				if ContainsSliceString(value, startDate) {
-					for index, val := range value {
-						if val == startDate {
-							if len(l.periods.Holiday.HourPeak[index]) >= 1 {
-								for _, v := range l.periods.Holiday.HourPeak[index] {
-									var peakPrice float64
-									peakPrice, _ = strconv.ParseFloat(v.IdlePrice, 10)
-									if l.member == 1 {
-										peakPrice, _ = strconv.ParseFloat(v.MemberPrice, 10)
-									}
-									// 跨日
-									if v.Start > v.End {
-										if v.Start <= period && v.End < period || v.Start > period && v.End > period {
-											//dateAccrual[dateKey][index] += dateSlicePrice[date]
-											//if _, ok := dateDeduct[dateKey][index]; !ok {
-											//	dateDeduct[dateKey][index] = peakPrice
-											//}
-											if _, ok := dateAccrual[dateKey][index]; !ok {
-												if dateSlicePrice[dateTimeKey] >= peakPrice {
-													dateSlicePrice[dateTimeKey] = peakPrice
-													dateAccrual[dateKey][index] += peakPrice
-												} else {
-													dateAccrual[dateKey][index] += dateSlicePrice[dateTimeKey]
-												}
-											} else if daVal, ok := dateAccrual[dateKey][index]; ok {
-												if daVal >= peakPrice {
-													dateSlicePrice[dateTimeKey] = 0
-												} else {
-													surplusPeak := (peakPrice - daVal)
-													dateAccrual[dateKey][index] += surplusPeak
-													if dateSlicePrice[date] > surplusPeak {
-														dateSlicePrice[date] = surplusPeak
-													}
-												}
-											}
-											//if dateDeduct[dateKey][index] < dateAccrual[dateKey][index] {
-											//	dateSlicePrice[dateTimeKey] = 0
-											//	//fmt.Println(dateTimeKey, "至为0")
-											//}
-											isOk = 1
-										}
-									}
-									// 当日
-									if v.Start < v.End && v.Start <= period && v.End > period {
-										//dateAccrual[dateKey][index] += dateSlicePrice[date]
-										//if _, ok := dateDeduct[dateKey][index]; !ok {
-										//	dateDeduct[dateKey][index] = peakPrice
-										//}
-										if _, ok := dateAccrual[dateKey][index]; !ok {
-											if dateSlicePrice[dateTimeKey] >= peakPrice {
-												dateSlicePrice[dateTimeKey] = peakPrice
-												dateAccrual[dateKey][index] += peakPrice
-											} else {
-												dateAccrual[dateKey][index] += dateSlicePrice[dateTimeKey]
-											}
-										} else if daVal, ok := dateAccrual[dateKey][index]; ok {
-											if daVal >= peakPrice {
-												dateSlicePrice[dateTimeKey] = 0
-											} else {
-												surplusPeak := (peakPrice - daVal)
-												dateAccrual[dateKey][index] += surplusPeak
-												if dateSlicePrice[date] > surplusPeak {
-													dateSlicePrice[date] = surplusPeak
-												}
-											}
-										}
-										//if dateDeduct[dateKey][index] < dateAccrual[dateKey][index] {
-										//	//fmt.Println(dateTimeKey, "至为0")
-										//	dateSlicePrice[dateTimeKey] = 0
-										//}
-										isOk = 1
-									}
-								}
-							}
-						}
-					}
-					continue
-				}
-			}
-		}
-		//星期
-		if l.periods.Week != nil && isOk == 0 {
-			startDay := int64(currentTime.Weekday())
-			if startDay == 0 {
-				startDay = 7
-			}
-			if ContainsSliceInt64(l.periods.Week.Week, startDay) {
-				if len(l.periods.Week.HourPeak) >= 1 {
-					for index, v := range l.periods.Week.HourPeak {
-						var peakPrice float64
-						peakPrice, _ = strconv.ParseFloat(v.IdlePrice, 10)
-						if l.member == 1 {
-							peakPrice, _ = strconv.ParseFloat(v.MemberPrice, 10)
-						}
-						// 跨日
-						if v.Start > v.End {
-							if v.Start <= period && v.End < period || v.Start > period && v.End > period {
-								//dateAccrual[dateKey][index] += dateSlicePrice[date]
-								//if _, ok := dateDeduct[dateKey][index]; !ok {
-								//	dateDeduct[dateKey][index] = peakPrice
-								//}
-
-								if _, ok := dateAccrual[dateKey][index]; !ok {
-									if dateSlicePrice[dateTimeKey] >= peakPrice {
-										dateSlicePrice[dateTimeKey] = peakPrice
-										dateAccrual[dateKey][index] += peakPrice
-									} else {
-										dateAccrual[dateKey][index] += dateSlicePrice[dateTimeKey]
-									}
-								} else if daVal, ok := dateAccrual[dateKey][index]; ok {
-									if daVal >= peakPrice {
-										dateSlicePrice[dateTimeKey] = 0
-									} else {
-										surplusPeak := (peakPrice - daVal)
-										dateAccrual[dateKey][index] += surplusPeak
-										if dateSlicePrice[date] > surplusPeak {
-											dateSlicePrice[date] = surplusPeak
-										}
-									}
-								}
-
-								isOk = 1
-							}
-						}
-						// 当日
-						if v.Start < v.End && v.Start <= period && v.End > period {
-							//dateAccrual[dateKey][index] += dateSlicePrice[date]
-							//if _, ok := dateDeduct[dateKey][index]; !ok {
-							//	dateDeduct[dateKey][index] = peakPrice
-							//}
-
-							if _, ok := dateAccrual[dateKey][index]; !ok {
-								if dateSlicePrice[dateTimeKey] >= peakPrice {
-									dateSlicePrice[dateTimeKey] = peakPrice
-									dateAccrual[dateKey][index] += peakPrice
-								} else {
-									dateAccrual[dateKey][index] += dateSlicePrice[dateTimeKey]
-								}
-							} else if daVal, ok := dateAccrual[dateKey][index]; ok {
-								if daVal >= peakPrice {
-									dateSlicePrice[dateTimeKey] = 0
-								} else {
-									surplusPeak := (peakPrice - daVal)
-									dateAccrual[dateKey][index] += surplusPeak
-									if dateSlicePrice[date] > surplusPeak {
-										dateSlicePrice[date] = surplusPeak
-									}
-								}
-							}
-							isOk = 1
-						}
-					}
-				}
-			}
-			//fmt.Println(tempStartTime.Format(time.DateTime), "开始时间存在星期")
-			//fmt.Println("星期在范围内", tempCurrentTime.Format(time.DateTime))
-		}
-		// 小时
-		if l.periods.Hour != nil && isOk == 0 {
-			startDay := int64(currentTime.Weekday())
-			if startDay == 0 {
-				startDay = 7
-			}
-			if len(l.periods.Hour.HourPeak) >= 1 {
-				for index, v := range l.periods.Hour.HourPeak {
-					var peakPrice float64
-					peakPrice, _ = strconv.ParseFloat(v.IdlePrice, 10)
-					if l.member == 1 {
-						peakPrice, _ = strconv.ParseFloat(v.MemberPrice, 10)
-					}
-					// 跨日
-					if v.Start > v.End {
-						if v.Start <= period && v.End < period || v.Start > period && v.End > period {
-							//dateAccrual[dateKey][index] += dateSlicePrice[date]
-							//if _, ok := dateDeduct[dateKey][index]; !ok {
-							//	dateDeduct[dateKey][index] = peakPrice
-							//}
-							if _, ok := dateAccrual[dateKey][index]; !ok {
-								if dateSlicePrice[dateTimeKey] >= peakPrice {
-									dateSlicePrice[dateTimeKey] = peakPrice
-									dateAccrual[dateKey][index] += peakPrice
-								} else {
-									dateAccrual[dateKey][index] += dateSlicePrice[dateTimeKey]
-								}
-							} else if daVal, ok := dateAccrual[dateKey][index]; ok {
-								if daVal >= peakPrice {
-									dateSlicePrice[dateTimeKey] = 0
-								} else {
-									surplusPeak := (peakPrice - daVal)
-									dateAccrual[dateKey][index] += surplusPeak
-									if dateSlicePrice[date] > surplusPeak {
-										dateSlicePrice[date] = surplusPeak
-									}
-								}
-							}
-							//if dateDeduct[dateKey][index] < dateAccrual[dateKey][index] {
-							//	dateSlicePrice[dateTimeKey] = 0
-							//	//fmt.Println(dateTimeKey, "至为0")
-							//}
-						}
-					}
-					// 当日
-					if v.Start < v.End && v.Start <= period && v.End > period {
-						//dateAccrual[dateKey][index] += dateSlicePrice[date]
-						//if _, ok := dateDeduct[dateKey][index]; !ok {
-						//	dateDeduct[dateKey][index] = peakPrice
-						//}
-						if _, ok := dateAccrual[dateKey][index]; !ok {
-							if dateSlicePrice[dateTimeKey] >= peakPrice {
-								dateSlicePrice[dateTimeKey] = peakPrice
-								dateAccrual[dateKey][index] += peakPrice
-							} else {
-								dateAccrual[dateKey][index] += dateSlicePrice[dateTimeKey]
-							}
-						} else if daVal, ok := dateAccrual[dateKey][index]; ok {
-							if daVal >= peakPrice {
-								dateSlicePrice[dateTimeKey] = 0
-							} else {
-								surplusPeak := (peakPrice - daVal)
-								dateAccrual[dateKey][index] += surplusPeak
-								if dateSlicePrice[date] > surplusPeak {
-									dateSlicePrice[date] = surplusPeak
-								}
-							}
-						}
-						//if dateDeduct[dateKey][index] < dateAccrual[dateKey][index] {
-						//	dateSlicePrice[dateTimeKey] = 0
-						//	//fmt.Println(dateTimeKey, "至为0")
-						//}
-					}
-				}
-			}
-		}
-	}
-
-	for date, val := range hourPeriodList {
-		tempVal := val
-		if valPrice, ok := dateSlicePrice[date]; ok {
-			if valPrice != tempVal.Price {
-				if vm, oks := hourPeriodList[date]; oks {
-					vm.HourPeak = 1
-					vm.HourPeakPrice = valPrice
-					hourPeriodList[date] = vm
-				}
-			}
-		}
-	}
-	var price float64
-	for _, value := range dateSlicePrice {
-		tempValuePrice := value
-		price += tempValuePrice
-	}
-	//系统提示词：按什么方法什么方式做什么事情
-	return price, hourPeriodList
+	return amount
 }
 
-// stairs 按开台后的累计使用分钟数匹配阶梯，每段只计费一次。
-func (l *Charging) stairs(startDateTime, endDateTime time.Time, stairs []HourStairs) (float64, map[string]HourPeriodList) {
-	duration := int64(endDateTime.Sub(startDateTime) / time.Minute)
-	// 旧快照只有从 0 开始的小时索引，补齐起点时不改动调用方的快照。
-	stairs = append([]HourStairs(nil), stairs...)
+// 按时间顺序扣减剩余封顶额度，明细保留封顶前的原价。
+func (l *Charging) computePeak(times []periodTimes, items map[string]HourPeriodList) (float64, map[string]HourPeriodList) {
+	keys := make([]string, 0, len(items))
+	for key := range items {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	paid := make(map[time.Time]decimal.Decimal)
+	total := decimal.NewFromInt(0)
+	i := 0
+	for _, key := range keys {
+		item := items[key]
+		at, _ := time.ParseInLocation("2006-01-02 15", key, time.Local)
+		for i+1 < len(times) && !at.Before(times[i].EndTime) {
+			i++
+		}
+		price := decimal.NewFromFloat(item.Price)
+		charged := times[i].cappedPrice(at, l.member, price, paid)
+		if charged.LessThan(price) {
+			item.HourPeak = 1
+			item.HourPeakPrice, _ = charged.Float64()
+			items[key] = item
+		}
+		total = total.Add(charged)
+	}
+	price, _ := total.Float64()
+	return price, items
+}
+
+// 阶梯按累计使用时长进位，切换单价不重启周期。
+func (l *Charging) stairCycle() int64 {
+	switch l.chargingMode {
+	case 1, 6, 7, 8, 9:
+		return 1
+	case 2, 3:
+		return 30
+	case 4, 5:
+		return 60
+	case 10, 11:
+		return l.cycleMinute
+	default:
+		return 0
+	}
+}
+
+// 阶梯按开台后的累计使用时间排序。复用快照时不改调用方的数据。
+func (l *Charging) stairPeriods(cycle int64) []HourStairs {
+	stairs := append([]HourStairs(nil), l.periods.HourStairs...)
 	for i := range stairs {
 		if stairs[i].Start == 0 && stairs[i].End == 0 {
 			stairs[i].Start = stairs[i].Index * 60
 		}
 	}
 	sort.SliceStable(stairs, func(i, j int) bool { return stairs[i].Start < stairs[j].Start })
-
-	// fillTime 已补足起步时长，模式 6～9 超出起步时长后按分钟计费。
-	var cycle int64
-	switch l.chargingMode {
-	case 1, 6, 7, 8, 9:
-		cycle = 1
-	case 2, 3:
-		cycle = 30
-	case 4, 5:
-		cycle = 60
-	case 10, 11:
-		cycle = l.cycleMinute
-	default:
-		return 0, nil
+	// 普通模式按周期起点的单价计费，跨时段模式按实际换档时刻拆分。
+	isSpan := l.chargingMode == 3 || l.chargingMode == 5 || l.chargingMode == 11
+	if !isSpan {
+		for i := range stairs {
+			stairs[i].Start = (stairs[i].Start + cycle - 1) / cycle * cycle
+			stairs[i].End = (stairs[i].End + cycle - 1) / cycle * cycle
+		}
 	}
+	for i := 0; i+1 < len(stairs); i++ {
+		if stairs[i].End == 0 || stairs[i].End > stairs[i+1].Start {
+			stairs[i].End = stairs[i+1].Start
+		}
+	}
+	return stairs
+}
 
-	details := make(map[string]HourPeriodList)
-	weightedPrice, total := decimal.Zero, decimal.Zero
-	for i, stair := range stairs {
-		if duration <= stair.Start {
+// 按同一份阶梯价计算应收。反算时在首次达到目标金额的周期结束。
+func (l *Charging) stairs(start time.Time, minutes int64, budget decimal.Decimal) (float64, time.Time, map[string]HourPeriodList) {
+	cycle := l.stairCycle()
+	if cycle <= 0 {
+		return 0, start, nil
+	}
+	periods := l.stairPeriods(cycle)
+	// 1. 将金额按各档单价折算成累计分钟，保留免费首档和跨档的小数余额。
+	if budget.IsPositive() {
+		remaining := budget.Mul(decimal.NewFromInt(60))
+		for i, period := range periods {
+			rate := chargeRate(l.member, period.IdlePrice, period.MemberPrice)
+			if !rate.IsPositive() || (period.End <= period.Start && i < len(periods)-1) {
+				continue
+			}
+			if period.End > 0 || i < len(periods)-1 {
+				amount := rate.Mul(decimal.NewFromInt(period.End - period.Start))
+				if amount.LessThan(remaining) {
+					remaining = remaining.Sub(amount)
+					continue
+				}
+			}
+			minutes = period.Start + remaining.Div(rate).Ceil().IntPart()
 			break
 		}
-		// 未指定终点时延续到下一档，最后一档延续到实际结束。
-		end := duration
-		if stair.End > 0 && stair.End < end {
-			end = stair.End
-		}
-		if i+1 < len(stairs) && stairs[i+1].Start < end {
-			end = stairs[i+1].Start
-		}
-		minutes := end - stair.Start
 		if minutes <= 0 {
+			return 0, start, nil
+		}
+	}
+
+	// 2. 整笔只进位一次，按累计金额截分，避免各档分别截分的误差。
+	minutes = (minutes + cycle - 1) / cycle * cycle
+	details := make(map[string]HourPeriodList)
+	var weightedPrice, total decimal.Decimal
+	for i, period := range periods {
+		if minutes <= period.Start {
+			break
+		}
+		end := minutes
+		if (period.End > 0 || i < len(periods)-1) && period.End < end {
+			end = period.End
+		}
+		if end <= period.Start {
 			continue
 		}
-
-		rate := stair.IdlePrice
-		if l.member == 1 {
-			rate = stair.MemberPrice
-		}
-		hourPrice, _ := decimal.NewFromString(rate)
-		chargedMinutes := (minutes + cycle - 1) / cycle * cycle
-		// 按累计金额截分，避免逐档截分让明细合计与应收不一致。
-		weightedPrice = weightedPrice.Add(hourPrice.Mul(decimal.NewFromInt(chargedMinutes)))
+		rate := chargeRate(l.member, period.IdlePrice, period.MemberPrice)
+		duration := end - period.Start
+		weightedPrice = weightedPrice.Add(rate.Mul(decimal.NewFromInt(duration)))
 		subtotal := weightedPrice.Div(decimal.NewFromInt(60)).RoundFloor(2)
 		amount := subtotal.Sub(total)
 		total = subtotal
-
-		// 多档可能在同一个自然小时内开始，明细按小时累计。
-		startTime := startDateTime.Add(time.Duration(stair.Start) * time.Minute)
-		key := startTime.Format("2006-01-02 15")
-		detail := details[key]
-		if detail.StartDate == "" {
-			detail.StartDate = startTime.Format("2006-01-02 15:04")
+		// 同一小时再换档时用分钟区分，避免后一档覆盖前一档单价。
+		at := start.Add(time.Duration(period.Start) * time.Minute)
+		key := at.Format("2006-01-02 15")
+		if _, exists := details[key]; exists {
+			key = at.Format("2006-01-02 15:04")
 		}
-		detail.EndDate = startDateTime.Add(time.Duration(end) * time.Minute).Format("2006-01-02 15:04")
-		detail.Duration += minutes
-		detail.HourPrice, _ = hourPrice.Float64()
-		detail.Price, _ = decimal.NewFromFloat(detail.Price).Add(amount).Float64()
-		details[key] = detail
+		item := HourPeriodList{
+			StartDate: at.Format("2006-01-02 15:04"),
+			EndDate:   start.Add(time.Duration(end) * time.Minute).Format("2006-01-02 15:04"),
+			Duration:  duration,
+		}
+		item.HourPrice, _ = rate.Float64()
+		item.Price, _ = amount.Float64()
+		details[key] = item
 	}
 	price, _ := total.Float64()
-	return price, details
+	return price, start.Add(time.Duration(minutes) * time.Minute), details
 }
 
 func (l *Charging) computeMinute(times []periodTimes) (float64, map[string]HourPeriodList) {
