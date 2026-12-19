@@ -1084,8 +1084,11 @@ func (l *ChargingTransfer) moneyTransferCycleAndMinuteTime(money float64, startD
 	return startDate, lastEndTime.Format("2006-01-02 15:04"), periodList
 }
 
-// MoneyTransfer 根据可用金额计算结束时间，金额不足一分钟时沿用向上取整规则。
+// MoneyTransfer 仅按分钟计费时反算时长，其他模式保留起始时间且不生成明细。
 func (l *ChargingTransfer) MoneyTransfer(money float64, startDate string) (string, string, map[string]HourPeriodList) {
+	if l.chargingMode != 1 {
+		return startDate, startDate, nil
+	}
 	const layout = "2006-01-02 15:04"
 	start, err := time.ParseInLocation(layout, startDate, time.Local)
 	if err != nil || money <= 0 {

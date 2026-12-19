@@ -105,30 +105,25 @@ func NewChargeMode(periods ChargePeriodAssembly, member int64, chargingMode int6
 	return &Charging{periods: periods, member: member, chargingMode: chargingMode, cycleMinute: cycleMinute}
 }
 
-// 填充时间
-func (l *Charging) fillTime(startDateTime, endDateTime time.Time) time.Time {
-	// 半小时计费，如果时间小于半小时则初始设置半个小时
-	if ContainsSliceInt64([]int64{2, 3, 6, 7}, l.chargingMode) {
-		tempMinute := decimal.NewFromFloat(endDateTime.Sub(startDateTime).Minutes()).IntPart()
-		if tempMinute < 30 {
-			endDateTime = endDateTime.Add(time.Duration(30-tempMinute) * time.Minute)
+// 从开台时间补足计费周期，再按日期和时段拆价，避免跨时段重复进位。
+func (l *Charging) fillTime(start, end time.Time) time.Time {
+	duration := end.Sub(start)
+	switch l.chargingMode {
+	case 6, 7:
+		if duration < 30*time.Minute {
+			return start.Add(30 * time.Minute)
+		}
+	case 8, 9:
+		if duration < time.Hour {
+			return start.Add(time.Hour)
 		}
 	}
-	// 一小时计费，如果时间小于一小时则初始设置一个小时
-	if ContainsSliceInt64([]int64{4, 5, 8, 9}, l.chargingMode) {
-		tempMinute := decimal.NewFromFloat(endDateTime.Sub(startDateTime).Minutes()).IntPart()
-		if tempMinute < 60 {
-			endDateTime = endDateTime.Add(time.Duration(60-tempMinute) * time.Minute)
-		}
+
+	cycle := time.Duration(l.chargeCycle()) * time.Minute
+	if cycle > 0 && duration%cycle != 0 {
+		return end.Add(cycle - duration%cycle)
 	}
-	// 以10分钟作为一个收费周期，第1分钟后开始计费(自定义计费方式)
-	if ContainsSliceInt64([]int64{10, 11}, l.chargingMode) {
-		tempMinute := decimal.NewFromFloat(endDateTime.Sub(startDateTime).Minutes()).IntPart()
-		if tempMinute < l.cycleMinute {
-			endDateTime = endDateTime.Add(time.Duration(l.cycleMinute-tempMinute) * time.Minute)
-		}
-	}
-	return endDateTime
+	return end
 }
 
 // 按日期选择收费时段和封顶时段。同组的所有节假日共用一套配置。
@@ -245,6 +240,17 @@ func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPe
 		if period.EndTime.After(end) {
 			period.EndTime = end
 		}
+		// 封顶按整点拆分明细，跨夜时沿用原时段的价格和封顶配置。
+		if len(period.peaks) > 0 {
+			nextHour := at.Add(time.Duration(60-at.Minute()) * time.Minute)
+			for nextHour.Before(period.EndTime) {
+				part := period
+				part.EndTime = nextHour
+				times = append(times, part)
+				period.StartTime = nextHour
+				nextHour = nextHour.Add(time.Hour)
+			}
+		}
 		times = append(times, period)
 		at = period.EndTime
 	}
@@ -325,8 +331,8 @@ func (l *Charging) computePeak(times []periodTimes, items map[string]HourPeriodL
 	return price, items
 }
 
-// 阶梯按累计使用时长进位，切换单价不重启周期。
-func (l *Charging) stairCycle() int64 {
+// 普通和阶梯计费共用周期。首段起步价补足后按分钟计费。
+func (l *Charging) chargeCycle() int64 {
 	switch l.chargingMode {
 	case 1, 6, 7, 8, 9:
 		return 1
@@ -368,7 +374,7 @@ func (l *Charging) stairPeriods(cycle int64) []HourStairs {
 
 // 按同一份阶梯价计算应收。反算时在首次达到目标金额的周期结束。
 func (l *Charging) stairs(start time.Time, minutes int64, budget decimal.Decimal) (float64, time.Time, map[string]HourPeriodList) {
-	cycle := l.stairCycle()
+	cycle := l.chargeCycle()
 	if cycle <= 0 {
 		return 0, start, nil
 	}
@@ -396,8 +402,7 @@ func (l *Charging) stairs(start time.Time, minutes int64, budget decimal.Decimal
 		}
 	}
 
-	// 2. 整笔只进位一次，按累计金额截分，避免各档分别截分的误差。
-	minutes = (minutes + cycle - 1) / cycle * cycle
+	// 2. 正算已补足整笔周期，累计后截分避免各档分别截分的误差。
 	details := make(map[string]HourPeriodList)
 	var weightedPrice, total decimal.Decimal
 	for i, period := range periods {
@@ -741,6 +746,7 @@ func (l *Charging) computeHalfHourOrMinute(times []periodTimes) (float64, map[st
 
 		if lastDiffMinute != 0 {
 			timeV.StartTime = timeV.StartTime.Add(time.Duration(lastDiffMinute) * time.Minute)
+			lastDiffMinute = 0
 		}
 		halfHourPrice, _ := decimal.NewFromFloat(timeV.Price).Div(decimal.NewFromInt(2)).Float64()
 		minutePrice, _ := decimal.NewFromFloat(timeV.Price).Div(decimal.NewFromInt(60)).Float64()
@@ -877,6 +883,7 @@ func (l *Charging) computeHourOrMinute(times []periodTimes) (float64, map[string
 
 		if lastDiffMinute != 0 {
 			timeV.StartTime = timeV.StartTime.Add(time.Duration(lastDiffMinute) * time.Minute)
+			lastDiffMinute = 0
 		}
 		//halfHourPrice, _ := decimal.NewFromFloat(timeV.Price).Div(decimal.NewFromInt(2)).Float64()
 		minutePrice, _ := decimal.NewFromFloat(timeV.Price).Div(decimal.NewFromInt(60)).Float64()
@@ -1079,19 +1086,16 @@ func (l *Charging) computeHourOrMinute(times []periodTimes) (float64, map[string
 	return price, allHourPeriodList
 }
 
-// 以10分钟作为一个收费周期，第1分钟后开始计费，如果时间段内计算时长小于收费周期，累计至下个时段
-// 并在下个时段内扣除上个时段少于的时间[因为以收一个时段价格]，然后在计算下周期时段价格，依次类推)
+// 自定义普通周期按每个周期起点所在时段的单价收费。
 func (l *Charging) computeCycleAndMinute(times []periodTimes) (float64, map[string]HourPeriodList) {
 	//periods := make(map[int64]float64) // 时段费用详情
 	var price float64
-	var lastDiffMinute int64
+	// 直接延续下一个周期的起点，避免跨过多个短时段时重复扣减分钟。
+	nextStart := times[0].StartTime
 	//periodList := make([]*PeriodList, 0)
 	//hourPeriodList := make(map[string]float64, 0)
 	hourPeriodLists := make(map[string][]HourPeriodList, 0)
 	for _, timeV := range times {
-		if lastDiffMinute != 0 {
-			timeV.StartTime = timeV.StartTime.Add(time.Duration(lastDiffMinute) * time.Minute)
-		}
 
 		var cyclePrice float64
 		// 半小时
@@ -1109,21 +1113,11 @@ func (l *Charging) computeCycleAndMinute(times []periodTimes) (float64, map[stri
 		}
 
 		// 周期消费金额
-		tempStartTime := timeV.StartTime
-		for {
-			if timeV.EndTime.Unix() <= tempStartTime.Unix() {
-				break
-			}
-
-			tempMinute := int64(timeV.EndTime.Sub(tempStartTime).Minutes())
-			if tempMinute < l.cycleMinute {
-				lastDiffMinute = l.cycleMinute - int64(tempMinute)
-			}
-			//hourPeriodList[tempStartTime.Format("2006-01-02 15")] += cyclePrice
-			tempStartTimeD := tempStartTime.Add(time.Duration(l.cycleMinute) * time.Minute)
-			hourPeriodLists[tempStartTime.Format("2006-01-02 15")] = append(hourPeriodLists[tempStartTime.Format("2006-01-02 15")],
-				HourPeriodList{Price: cyclePrice, Duration: l.cycleMinute, StartDate: tempStartTime.Format("2006-01-02 15:04"), EndDate: tempStartTimeD.Format("2006-01-02 15:04"), HourPrice: timeV.Price})
-			tempStartTime = tempStartTimeD
+		for nextStart.Before(timeV.EndTime) {
+			nextEnd := nextStart.Add(time.Duration(l.cycleMinute) * time.Minute)
+			hourPeriodLists[nextStart.Format("2006-01-02 15")] = append(hourPeriodLists[nextStart.Format("2006-01-02 15")],
+				HourPeriodList{Price: cyclePrice, Duration: l.cycleMinute, StartDate: nextStart.Format("2006-01-02 15:04"), EndDate: nextEnd.Format("2006-01-02 15:04"), HourPrice: timeV.Price})
+			nextStart = nextEnd
 		}
 
 		//var totalPrice float64
@@ -2080,8 +2074,7 @@ func (l *Charging) computeHourOrMinuteModeTwo(times []periodTimes) (float64, map
 	return price, allHourPeriodList
 }
 
-// 以10分钟作为一个收费周期，第1分钟后开始计费，如果时间段内计算时长小于收费周期，累计至下个时段
-// 并在下个时段内扣除上个时段少于的时间[如果跨时段按跨时段分钟计费]，然后在计算下周期时段价格，依次类推)
+// 自定义跨时段周期已按整笔补足，按每个时段覆盖的分钟拆价。
 func (l *Charging) computeCycleAndMinuteModeTwo(times []periodTimes) (float64, map[string]HourPeriodList) {
 	//periods := make(map[int64]float64) // 时段费用详情
 	var price float64
