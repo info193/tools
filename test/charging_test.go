@@ -555,3 +555,38 @@ func TestChargingInvalidCycle(t *testing.T) {
 		}
 	}
 }
+
+// 验证跨午夜按次日单价继续计费，结束时刻不重复计入。
+func TestChargingMidnight(t *testing.T) {
+	for _, tc := range []struct {
+		name, start, end string
+		isMondayPrice    bool
+		minutes          int64
+		want             float64
+	}{
+		{"当日", "2025-11-30 13:00", "2025-11-30 14:20", false, 80, 80},
+		{"零点结束", "2025-11-30 23:00", "2025-12-01 00:00", false, 60, 60},
+		{"零点开始", "2025-12-01 00:00", "2025-12-01 00:20", false, 20, 20},
+		{"跨日", "2025-11-29 23:00", "2025-11-30 00:20", false, 80, 80},
+		{"跨月", "2025-11-30 23:00", "2025-12-01 00:40", false, 100, 100},
+		{"跨年", "2025-12-31 23:59", "2026-01-01 00:01", false, 2, 2},
+		{"连续两晚", "2025-11-30 23:00", "2025-12-02 00:20", false, 1520, 1520},
+		{"周一调价", "2025-11-30 23:00", "2025-12-01 00:20", true, 80, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var periods utils.ChargePeriodAssembly
+			periods.Hour = &utils.ChargePeriodSetHour{Hour: []utils.CPHour{{Start: 0, End: 24, IdlePrice: "60"}}}
+			if tc.isMondayPrice {
+				periods.Week = &utils.ChargePeriodSetWeek{Week: []int64{1}, Hour: []utils.CPHour{{Start: 0, End: 24, IdlePrice: "120"}}}
+			}
+			price, details := utils.NewChargeMode(periods, 0, 1, 0).Outlay(tc.start, tc.end)
+			var minutes int64
+			for _, detail := range details {
+				minutes += detail.Duration
+			}
+			if price != tc.want || minutes != tc.minutes {
+				t.Fatalf("应计 %d 分钟 %.2f 元，实际 %d 分钟 %.2f 元", tc.minutes, tc.want, minutes, price)
+			}
+		})
+	}
+}

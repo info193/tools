@@ -141,8 +141,6 @@ func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPe
 	//periods := make(map[int64]float64) // 时段费用详情
 	startDateTime, _ := time.ParseInLocation("2006-01-02 15:04", startDate, time.Local)
 	endDateTime, _ := time.ParseInLocation("2006-01-02 15:04", endDate, time.Local)
-	currentTime, _ := time.ParseInLocation("2006-01-02 15:04", startDate, time.Local)
-	tempCurrentTime, _ := time.ParseInLocation("2006-01-02 15:04", startDate, time.Local)
 	// 自定义周期必须能向前推进计费时间。
 	if (l.chargingMode == 10 || l.chargingMode == 11) && l.cycleMinute <= 0 {
 		return 0, nil
@@ -168,11 +166,10 @@ func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPe
 		return l.stairs(startDateTime, endDateTime, l.periods.HourStairs)
 	} else {
 		times := make([]periodTimes, 0)
-		for {
-			if tempCurrentTime.Format("2006-01-02 15:04") > endDateTime.Format("2006-01-02 15:04") {
-				break
-			}
-			//isHourStairs := 0
+		currentTime := startDateTime
+		for currentTime.Before(endDateTime) {
+			year, month, day := currentTime.Date()
+			nextDay := time.Date(year, month, day+1, 0, 0, 0, 0, currentTime.Location())
 			isOk := 0
 			hours := make(map[int]ChargePeriod, 0)
 			var hourPrice float64
@@ -285,7 +282,7 @@ func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPe
 			}
 
 			// 小时
-			if tempCurrentTime.Unix() <= endDateTime.Unix() && l.periods.Hour != nil && isOk == 0 {
+			if l.periods.Hour != nil && isOk == 0 {
 				isOk = 1
 				for ind, hour := range l.periods.Hour.Hour {
 					hourPrice, _ = strconv.ParseFloat(hour.IdlePrice, 10)
@@ -325,31 +322,9 @@ func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPe
 				}
 				//fmt.Println("小时在范围内")
 			}
-			//fmt.Println(hours, "....|||||||||...")
-			//fmt.Println(tempCurrentTime.Format(time.DateTime), count)
 
-			//fmt.Println(hours, "====")
 			var periodStartTime time.Time
 			var periodEndTime time.Time
-			//if isHourStairs == 1 {
-			//	//tempStartTime := tempCurrentTime
-			//	tempAddCurrentTime, _ := time.ParseInLocation("2006-01-02 15:04", fmt.Sprintf("%v 00:00", tempCurrentTime.Add(time.Second*86400).Format("2006-01-02")), time.Local)
-			//	if tempAddCurrentTime.Unix() > endDateTime.Unix() {
-			//		//fmt.Println("1----", tempStartTime.Format(time.DateTime), endDateTime.Format(time.DateTime))
-			//		tempCurrentTime = endDateTime.Add(120 * time.Second)
-			//	} else {
-			//		//fmt.Println("2----", tempStartTime.Format(time.DateTime), tempAddCurrentTime.Format(time.DateTime))
-			//		tempCurrentTime = tempAddCurrentTime
-			//	}
-			//	currentTime = tempCurrentTime
-			//	//fmt.Println(hourStairsArr)
-			//	//fmt.Println(tempCurrentTime.Format(time.DateTime), "------2")
-			//	//} else {
-			//	//	//tempCurrentTime = tempCurrentTime.Add(86400 * time.Second)
-			//	//	//fmt.Println(tempCurrentTime.Format(time.DateTime), "------1")
-			//	//}
-			//}
-			tempCurrentTime = tempCurrentTime.Add(86400 * time.Second)
 			count := len(hours)
 			for i := 0; i < count; i++ {
 				if period, ok := hours[i]; ok {
@@ -442,7 +417,10 @@ func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPe
 						currentTime = periodEndTime
 					}
 				}
-
+			}
+			// 到达次日零点才重新读取时段，避免未匹配时重复计费。
+			if currentTime.Before(nextDay) {
+				break
 			}
 		}
 		// 1按分钟计费
