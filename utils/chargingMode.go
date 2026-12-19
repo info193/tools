@@ -54,8 +54,8 @@ type CPHour struct {
 
 type HourStairs struct {
 	Index       int64  `json:"index"`
-	Start       int64  `json:"-"`
-	End         int64  `json:"-"`
+	Start       int64  `json:"start,omitempty"`
+	End         int64  `json:"end,omitempty"`
 	IdlePrice   string `json:"idle_price"`
 	MemberPrice string `json:"member_price"`
 }
@@ -143,17 +143,29 @@ func (l *Charging) Outlay(startDate, endDate string) (float64, map[string]HourPe
 	endDateTime, _ := time.ParseInLocation("2006-01-02 15:04", endDate, time.Local)
 	currentTime, _ := time.ParseInLocation("2006-01-02 15:04", startDate, time.Local)
 	tempCurrentTime, _ := time.ParseInLocation("2006-01-02 15:04", startDate, time.Local)
+	// 自定义周期必须能向前推进计费时间。
+	if (l.chargingMode == 10 || l.chargingMode == 11) && l.cycleMinute <= 0 {
+		return 0, nil
+	}
 	endDateTime = l.fillTime(startDateTime, endDateTime) // 填充时间
 
 	//l.getCharge(startDateTime, endDateTime)
 	startDateYMD := startDateTime.Format("2006-01-02")
 	endDateYMD := endDateTime.Format("2006-01-02")
 	k := 0
-	//hourStairsArr := make(map[string][]HourStairs, 0)
-	// 时段封顶
-	if len(l.periods.HourStairs) == 0 {
-		price, hourPeriodList = l.stairs(startDateTime, endDateTime, l.periods.HourStairs)
-		return price, hourPeriodList
+	// 阶梯应从第 0 分钟开始。缺少首档或只有空占位时沿用时段价。
+	hasFirstStair := false
+	if len(l.periods.HourStairs) > 0 {
+		for _, stair := range l.periods.HourStairs {
+			isFirst := stair.Start == 0 && (stair.Index == 0 || stair.End > 0)
+			if isFirst && (stair.IdlePrice != "" || stair.MemberPrice != "") {
+				hasFirstStair = true
+				break
+			}
+		}
+	}
+	if hasFirstStair {
+		return l.stairs(startDateTime, endDateTime, l.periods.HourStairs)
 	} else {
 		times := make([]periodTimes, 0)
 		for {
@@ -776,216 +788,79 @@ func (l *Charging) computePeak(hourPeriodList map[string]HourPeriodList) (float6
 	return price, hourPeriodList
 }
 
+// stairs 按开台后的累计使用分钟数匹配阶梯，每段只计费一次。
 func (l *Charging) stairs(startDateTime, endDateTime time.Time, stairs []HourStairs) (float64, map[string]HourPeriodList) {
-	var price float64
-	duration := decimal.NewFromFloat(endDateTime.Sub(startDateTime).Minutes()).IntPart()
-	hourPeriodLists := make(map[string]HourPeriodList, 0)
-	tempCreateTime := startDateTime
-	for _, value := range stairs {
-		if duration < value.Start {
+	duration := int64(endDateTime.Sub(startDateTime) / time.Minute)
+	// 旧快照只有从 0 开始的小时索引，补齐起点时不改动调用方的快照。
+	stairs = append([]HourStairs(nil), stairs...)
+	for i := range stairs {
+		if stairs[i].Start == 0 && stairs[i].End == 0 {
+			stairs[i].Start = stairs[i].Index * 60
+		}
+	}
+	sort.SliceStable(stairs, func(i, j int) bool { return stairs[i].Start < stairs[j].Start })
+
+	// fillTime 已补足起步时长，模式 6～9 超出起步时长后按分钟计费。
+	var cycle int64
+	switch l.chargingMode {
+	case 1, 6, 7, 8, 9:
+		cycle = 1
+	case 2, 3:
+		cycle = 30
+	case 4, 5:
+		cycle = 60
+	case 10, 11:
+		cycle = l.cycleMinute
+	default:
+		return 0, nil
+	}
+
+	details := make(map[string]HourPeriodList)
+	weightedPrice, total := decimal.Zero, decimal.Zero
+	for i, stair := range stairs {
+		if duration <= stair.Start {
 			break
 		}
-		var totalPrice float64
-		tempPrice, _ := strconv.ParseFloat(value.IdlePrice, 10)
-		if l.member == 1 {
-			tempPrice, _ = strconv.ParseFloat(value.MemberPrice, 10)
+		// 未指定终点时延续到下一档，最后一档延续到实际结束。
+		end := duration
+		if stair.End > 0 && stair.End < end {
+			end = stair.End
 		}
-
-		if duration <= value.End && value.Start == 0 {
-			if l.chargingMode == 1 {
-				minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-				totalPrice, _ = decimal.NewFromInt(duration).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-			}
-			// 半小时
-			if ContainsSliceInt64([]int64{2, 3}, l.chargingMode) {
-				halfPrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(2)).Float64()
-				maxHalfHour := decimal.NewFromInt(duration).Div(decimal.NewFromInt(30)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxHalfHour).Mul(decimal.NewFromFloat(halfPrice)).Float64()
-			}
-			// 小时
-			if ContainsSliceInt64([]int64{4, 5}, l.chargingMode) {
-				maxHour := decimal.NewFromInt(duration).Div(decimal.NewFromInt(60)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxHour).Mul(decimal.NewFromFloat(tempPrice)).Float64()
-			}
-			// 按半小时计费开台不足半小时按半小时计费，超过半小时按分钟计费
-			if ContainsSliceInt64([]int64{6, 7}, l.chargingMode) {
-				halfPrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(2)).Float64()
-				if duration < 30 {
-					totalPrice = halfPrice
-				} else {
-					minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-					totalPrice, _ = decimal.NewFromInt(duration - 30).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-					totalPrice += halfPrice
-				}
-			}
-			// 按小时计费开台不足1小时按小时计费，超过1小时按分钟计费
-			if ContainsSliceInt64([]int64{8, 9}, l.chargingMode) {
-				if duration < 60 {
-					totalPrice = tempPrice
-				} else {
-					minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-					totalPrice, _ = decimal.NewFromInt(duration - 60).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-					totalPrice += tempPrice
-				}
-			}
-			// 以10分钟作为一个收费周期，第1分钟后开始计费
-			if ContainsSliceInt64([]int64{10, 11}, l.chargingMode) {
-				var cyclePrice float64
-				// 半小时
-				if l.cycleMinute == 30 {
-					halfPrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(2)).Float64()
-					cyclePrice = halfPrice
-				}
-				// 小时
-				if l.cycleMinute == 60 {
-					cyclePrice = tempPrice
-				}
-				if l.cycleMinute != 30 && l.cycleMinute != 60 {
-					minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-					cyclePrice, _ = decimal.NewFromFloat(minutePrice).Mul(decimal.NewFromInt(l.cycleMinute)).Float64()
-				}
-				maxCycleHour := decimal.NewFromInt(duration).Div(decimal.NewFromInt(l.cycleMinute)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxCycleHour).Mul(decimal.NewFromFloat(cyclePrice)).Float64()
-			}
-			tempCurrentTime := tempCreateTime.Add(time.Duration(duration) * time.Minute)
-			hourPeriodLists[tempCurrentTime.Format("2006-01-02 15")] = HourPeriodList{
-				StartDate: tempCreateTime.Format("2006-01-02 15:04"),
-				EndDate:   tempCurrentTime.Format("2006-01-02 15:04"),
-				Duration:  duration,
-				HourPrice: tempPrice,
-				Price:     totalPrice,
-			}
-			tempCreateTime = tempCurrentTime
-			// 立邦、三棵树、多乐士 水性漆
-			price += totalPrice
+		if i+1 < len(stairs) && stairs[i+1].Start < end {
+			end = stairs[i+1].Start
 		}
-
-		// 累加前期计费
-		if duration >= value.End {
-			tempValue := value.End - value.Start
-			if l.chargingMode == 1 {
-				minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-				totalPrice, _ = decimal.NewFromInt(tempValue).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-			}
-			// 半小时
-			if ContainsSliceInt64([]int64{2, 3}, l.chargingMode) {
-				halfPrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(2)).Float64()
-				maxHalfHour := decimal.NewFromInt(tempValue).Div(decimal.NewFromInt(30)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxHalfHour).Mul(decimal.NewFromFloat(halfPrice)).Float64()
-			}
-			// 小时
-			if ContainsSliceInt64([]int64{4, 5}, l.chargingMode) {
-				maxHour := decimal.NewFromInt(tempValue).Div(decimal.NewFromInt(60)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxHour).Mul(decimal.NewFromFloat(tempPrice)).Float64()
-			}
-			// 按半小时计费开台不足半小时按半小时计费，超过半小时按分钟计费
-			if ContainsSliceInt64([]int64{6, 7}, l.chargingMode) {
-				halfPrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(2)).Float64()
-				minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-				totalPrice, _ = decimal.NewFromInt(tempValue - 30).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-				totalPrice += halfPrice
-			}
-
-			// 按小时计费开台不足1小时按小时计费，超过1小时按分钟计费
-			if ContainsSliceInt64([]int64{8, 9}, l.chargingMode) {
-				minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-				totalPrice, _ = decimal.NewFromInt(tempValue - 60).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-				totalPrice += tempPrice
-			}
-			// 以10分钟作为一个收费周期，第1分钟后开始计费
-			if ContainsSliceInt64([]int64{10, 11}, l.chargingMode) {
-				var cyclePrice float64
-				// 半小时
-				if l.cycleMinute == 30 {
-					halfPrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(2)).Float64()
-					cyclePrice = halfPrice
-				}
-				// 小时
-				if l.cycleMinute == 60 {
-					cyclePrice = tempPrice
-				}
-				if l.cycleMinute != 30 && l.cycleMinute != 60 {
-					minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-					cyclePrice, _ = decimal.NewFromFloat(minutePrice).Mul(decimal.NewFromInt(l.cycleMinute)).Float64()
-				}
-				maxCycleHour := decimal.NewFromInt(tempValue).Div(decimal.NewFromInt(l.cycleMinute)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxCycleHour).Mul(decimal.NewFromFloat(cyclePrice)).Float64()
-			}
-			tempCurrentTime := tempCreateTime.Add(time.Duration(tempValue) * time.Minute)
-			hourPeriodLists[tempCreateTime.Format("2006-01-02 15")] = HourPeriodList{
-				StartDate: tempCreateTime.Format("2006-01-02 15:04"),
-				EndDate:   tempCurrentTime.Format("2006-01-02 15:04"),
-				Duration:  tempValue,
-				HourPrice: tempPrice,
-				Price:     totalPrice,
-			}
-			tempCreateTime = tempCurrentTime
-			price += totalPrice
+		minutes := end - stair.Start
+		if minutes <= 0 {
 			continue
 		}
 
-		// 在最后计费段内
-		if duration > value.Start && duration <= value.End && value.Start != 0 {
-			tempValue := duration - value.Start
-			if l.chargingMode == 1 {
-				minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-				totalPrice, _ = decimal.NewFromInt(tempValue).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-			}
-			// 半小时
-			if ContainsSliceInt64([]int64{2, 3}, l.chargingMode) {
-				halfPrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(2)).Float64()
-				maxHalfHour := decimal.NewFromInt(tempValue).Div(decimal.NewFromInt(30)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxHalfHour).Mul(decimal.NewFromFloat(halfPrice)).Float64()
-			}
-			// 小时
-			if ContainsSliceInt64([]int64{4, 5}, l.chargingMode) {
-				maxHour := decimal.NewFromInt(tempValue).Div(decimal.NewFromInt(60)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxHour).Mul(decimal.NewFromFloat(tempPrice)).Float64()
-			}
-			// 按半小时计费开台不足半小时按半小时计费，超过半小时按分钟计费
-			if ContainsSliceInt64([]int64{6, 7}, l.chargingMode) {
-				minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-				totalPrice, _ = decimal.NewFromInt(tempValue).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-			}
-			// 按小时计费开台不足1小时按小时计费，超过1小时按分钟计费
-			if ContainsSliceInt64([]int64{8, 9}, l.chargingMode) {
-				minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-				totalPrice, _ = decimal.NewFromInt(tempValue).Mul(decimal.NewFromFloat(minutePrice)).Float64()
-			}
-			// 以10分钟作为一个收费周期，第1分钟后开始计费
-			if ContainsSliceInt64([]int64{10, 11}, l.chargingMode) {
-				var cyclePrice float64
-				// 半小时
-				if l.cycleMinute == 30 {
-					halfPrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(2)).Float64()
-					cyclePrice = halfPrice
-				}
-				// 小时
-				if l.cycleMinute == 60 {
-					cyclePrice = tempPrice
-				}
-				if l.cycleMinute != 30 && l.cycleMinute != 60 {
-					minutePrice, _ := decimal.NewFromFloat(tempPrice).Div(decimal.NewFromInt(60)).Float64()
-					cyclePrice, _ = decimal.NewFromFloat(minutePrice).Mul(decimal.NewFromInt(l.cycleMinute)).Float64()
-				}
-				maxCycleHour := decimal.NewFromInt(tempValue).Div(decimal.NewFromInt(l.cycleMinute)).Ceil().IntPart()
-				totalPrice, _ = decimal.NewFromInt(maxCycleHour).Mul(decimal.NewFromFloat(cyclePrice)).Float64()
-			}
-			tempCurrentTime := tempCreateTime.Add(time.Duration(tempValue) * time.Minute)
-			hourPeriodLists[tempCreateTime.Format("2006-01-02 15")] = HourPeriodList{
-				StartDate: tempCreateTime.Format("2006-01-02 15:04"),
-				EndDate:   tempCurrentTime.Format("2006-01-02 15:04"),
-				Duration:  tempValue,
-				HourPrice: tempPrice,
-				Price:     totalPrice,
-			}
-			tempCreateTime = tempCurrentTime
-			price += totalPrice
+		rate := stair.IdlePrice
+		if l.member == 1 {
+			rate = stair.MemberPrice
 		}
+		hourPrice, _ := decimal.NewFromString(rate)
+		chargedMinutes := (minutes + cycle - 1) / cycle * cycle
+		// 按累计金额截分，避免逐档截分让明细合计与应收不一致。
+		weightedPrice = weightedPrice.Add(hourPrice.Mul(decimal.NewFromInt(chargedMinutes)))
+		subtotal := weightedPrice.Div(decimal.NewFromInt(60)).RoundFloor(2)
+		amount := subtotal.Sub(total)
+		total = subtotal
+
+		// 多档可能在同一个自然小时内开始，明细按小时累计。
+		startTime := startDateTime.Add(time.Duration(stair.Start) * time.Minute)
+		key := startTime.Format("2006-01-02 15")
+		detail := details[key]
+		if detail.StartDate == "" {
+			detail.StartDate = startTime.Format("2006-01-02 15:04")
+		}
+		detail.EndDate = startDateTime.Add(time.Duration(end) * time.Minute).Format("2006-01-02 15:04")
+		detail.Duration += minutes
+		detail.HourPrice, _ = hourPrice.Float64()
+		detail.Price, _ = decimal.NewFromFloat(detail.Price).Add(amount).Float64()
+		details[key] = detail
 	}
-	price, _ = decimal.NewFromFloat(price).RoundFloor(2).Float64()
-	//fmt.Println(price, duration, hourPeriodLists)
-	return price, hourPeriodLists
+	price, _ := total.Float64()
+	return price, details
 }
 
 func (l *Charging) computeMinute(times []periodTimes) (float64, map[string]HourPeriodList) {
@@ -1007,12 +882,17 @@ func (l *Charging) computeMinute(times []periodTimes) (float64, map[string]HourP
 			originStartTime, _ := time.ParseInLocation("2006-01-02 15:04:05", tempStartTime.Format("2006-01-02 15:00:00"), time.Local)
 			tempMinutes := decimal.NewFromFloat(tempStartTime.Sub(originStartTime).Minutes()).IntPart()
 			if tempMinutes != 0 {
-				hourTotalPrice, _ := decimal.NewFromInt(60 - tempMinutes).Mul(decimal.NewFromFloat(minutePrice)).Float64()
 				tempStartTimeD := tempStartTime.Add(time.Duration(60-tempMinutes) * time.Minute)
+				// 同一小时内结束的时段只计到实际截止时间。
+				if tempStartTimeD.After(timeV.EndTime) {
+					tempStartTimeD = timeV.EndTime
+				}
+				minutes := int64(tempStartTimeD.Sub(tempStartTime) / time.Minute)
+				hourTotalPrice, _ := decimal.NewFromInt(minutes).Mul(decimal.NewFromFloat(minutePrice)).Float64()
 				//hourPeriodList[tempStartTime.Format("2006-01-02 15")] = hourTotalPrice
 				//fmt.Println(hourTotalPrice, "====", tempStartTime.Format("2006-01-02 15"), "......", tempStartTime.Format(time.DateTime))
 				hourPeriodLists[tempStartTime.Format("2006-01-02 15")] = append(hourPeriodLists[tempStartTime.Format("2006-01-02 15")],
-					HourPeriodList{Price: hourTotalPrice, Duration: 60 - tempMinutes, StartDate: tempStartTime.Format("2006-01-02 15:04"), EndDate: tempStartTimeD.Format("2006-01-02 15:04"), HourPrice: timeV.Price})
+					HourPeriodList{Price: hourTotalPrice, Duration: minutes, StartDate: tempStartTime.Format("2006-01-02 15:04"), EndDate: tempStartTimeD.Format("2006-01-02 15:04"), HourPrice: timeV.Price})
 				tempStartTime = tempStartTimeD
 			} else {
 				if tempStartTime.Unix() <= timeV.EndTime.Unix() {

@@ -474,3 +474,84 @@ func TestCharging(t *testing.T) {
 	// custom_charge_cycle
 	// start_charge_minute
 }
+
+// 验证普通时段、索引阶梯和显式分钟区间的计费与明细。
+func TestChargingHourStairs(t *testing.T) {
+	const indexed = `[{"index":0,"idle_price":"60","member_price":"30"},{"index":1,"idle_price":"120","member_price":"60"}]`
+	const explicit = `[{"index":0,"start":0,"end":30,"idle_price":"60"},{"index":1,"start":30,"end":120,"idle_price":"120"}]`
+	for _, tc := range []struct {
+		name, stairs, start, end string
+		member                   int64
+		want                     float64
+	}{
+		{"普通时段", "[]", "12:00", "13:00", 0, 60},
+		{"分钟计费不足一小时", "[]", "12:15", "12:45", 0, 30},
+		{"单档按分截取", `[{"index":0,"idle_price":"10"}]`, "12:00", "12:10", 0, 1.66},
+		{"空占位", "[{}]", "12:00", "12:30", 0, 30},
+		{"缺少首档", `[{"index":1,"idle_price":"30"}]`, "12:00", "13:00", 0, 60},
+		{"免费首档", `[{"index":0,"idle_price":"0"},{"index":1,"idle_price":"60"}]`, "12:00", "13:30", 0, 30},
+		{"只有索引的单档", `[{"index":0,"idle_price":"80"}]`, "12:00", "13:00", 0, 80},
+		{"首档不足一小时", indexed, "12:00", "12:30", 0, 30},
+		{"首档整一小时", indexed, "12:00", "13:00", 0, 60},
+		{"显式整点", `[{"index":0,"start":0,"end":60,"idle_price":"60"}]`, "12:00", "13:00", 0, 60},
+		{"跨档一分钟", indexed, "12:00", "13:01", 0, 62},
+		{"会员跨档", indexed, "12:00", "13:30", 1, 60},
+		{"整两小时", indexed, "12:00", "14:00", 0, 180},
+		{"末档延续", indexed, "12:00", "14:30", 0, 240},
+		{"指定区间边界", explicit, "12:00", "12:30", 0, 30},
+		{"指定区间跨档", explicit, "12:00", "13:00", 0, 90},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var periods utils.ChargePeriodAssembly
+			if err := json.Unmarshal([]byte(tc.stairs), &periods.HourStairs); err != nil {
+				t.Fatal(err)
+			}
+			periods.Hour = &utils.ChargePeriodSetHour{Hour: []utils.CPHour{{Start: 0, End: 24, IdlePrice: "60"}}}
+			price, details := utils.NewChargeMode(periods, tc.member, 1, 0).Outlay("2024-06-01 "+tc.start, "2024-06-01 "+tc.end)
+			var sum float64
+			for _, detail := range details {
+				sum += detail.Price
+			}
+			if price != tc.want || sum != tc.want {
+				t.Fatalf("应收 %.2f，明细合计 %.2f，期望 %.2f", price, sum, tc.want)
+			}
+		})
+	}
+}
+
+// 验证不同计费周期的跨档价格和快照复用。
+func TestChargingStairCycles(t *testing.T) {
+	for _, tc := range []struct {
+		mode, cycle int64
+		want        float64
+	}{
+		{1, 0, 70}, {2, 0, 120}, {3, 0, 120}, {4, 0, 180}, {5, 0, 180},
+		{6, 0, 70}, {7, 0, 70}, {8, 0, 70}, {9, 0, 70},
+		{10, 10, 80}, {11, 10, 80},
+	} {
+		t.Run(fmt.Sprint(tc.mode), func(t *testing.T) {
+			stairs := []utils.HourStairs{{Index: 1, IdlePrice: "120"}, {Index: 0, IdlePrice: "60"}}
+			charging := utils.NewChargeMode(utils.ChargePeriodAssembly{HourStairs: stairs}, 0, tc.mode, tc.cycle)
+			for i := 0; i < 2; i++ {
+				price, detail := charging.Outlay("2024-06-01 23:30", "2024-06-02 00:35")
+				if price != tc.want || len(detail) != 2 {
+					t.Fatalf("应收 %.2f，期望 %.2f，明细 %+v", price, tc.want, detail)
+				}
+				if stairs[0].Index != 1 || stairs[0].Start != 0 || stairs[0].End != 0 {
+					t.Fatal("调用方的计费快照被修改")
+				}
+			}
+		})
+	}
+}
+
+// 自定义周期无效时不进入循环或除法。
+func TestChargingInvalidCycle(t *testing.T) {
+	periods := utils.ChargePeriodAssembly{HourStairs: []utils.HourStairs{{IdlePrice: "60"}}}
+	for _, mode := range []int64{10, 11} {
+		price, details := utils.NewChargeMode(periods, 0, mode, 0).Outlay("2024-06-01 12:00", "2024-06-01 12:10")
+		if price != 0 || details != nil {
+			t.Fatalf("模式 %d 的无效周期产生了计费明细", mode)
+		}
+	}
+}
